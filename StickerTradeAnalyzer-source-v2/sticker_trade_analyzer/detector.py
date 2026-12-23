@@ -19,6 +19,25 @@ class Detection:
         self.rect, self.sticker, self.score, self.patch = rect, sticker, score, patch
 
 
+def foreground(zone: np.ndarray) -> list[tuple[int, int, int, int]]:
+    background = np.median(zone.reshape(-1, 3), axis=0)
+    mask = (np.abs(zone - background).max(2) > 45).astype(np.uint8) * 255
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    return [(x, y, w, h) for x, y, w, h in map(cv2.boundingRect, contours)
+            if 20 <= w <= 320 and 20 <= h <= 320]
+
+
+def unknown_items(zone: np.ndarray, found: list) -> list[tuple[int, int, int, int]]:
+    taken = [(d.rect.x, d.rect.y, d.rect.width, d.rect.height) for d in found]
+    result = []
+    for box in sorted(foreground(zone), key=lambda b: b[2] * b[3], reverse=True):
+        if min(box[2:]) >= 32 and not any(_overlap(box, other) > 0.3 for other in taken):
+            taken.append(box)
+            result.append(box)
+    return result
+
+
 class ScreenDetector:
     def __init__(self, stickers: list[Sticker]) -> None:
         self.items: list[Sticker] = []
@@ -70,9 +89,11 @@ class ScreenDetector:
                         boxes.append((x, y, w, h))
         return sorted(boxes, key=lambda b: b[2] * b[3], reverse=True)[:800]
 
-    def detect(self, frame: np.ndarray) -> list[Detection]:
+    def detect(self, frame: np.ndarray, plain: bool = False) -> list[Detection]:
         """frame: RGB uint8 array; returned rects are frame coordinates."""
         boxes = self._proposals(frame) if self.items else []
+        if plain and self.items:
+            boxes = foreground(frame) + boxes
         if not boxes:
             return []
         found = []
