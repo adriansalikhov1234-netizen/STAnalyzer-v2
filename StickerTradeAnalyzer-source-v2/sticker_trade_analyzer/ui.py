@@ -18,13 +18,15 @@ from .history import HistoryManager
 from .hotkeys import GlobalHotkeys
 from .models import Rect, Sticker, TradeAnalysis
 from .overlay import ScreenOverlay
-from .detector import ScreenDetector
+from .detector import ScreenDetector, unknown_items
 from .recognition import StickerMatcher
 from .screen_capture import capture, roblox_windows, virtual_desktop
 from .settings import Settings, user_data_dir
 from .sticker_database import StickerDatabase
 from .trade_analyzer import analyze_trade
-from .trade_detector import TradeDetector
+from .models import Recognition
+from .verdict import badge_spot, judge, unexplained
+from .trade_window import TradeWindow, crop, yellow_share
 
 log = logging.getLogger(__name__)
 
@@ -207,7 +209,8 @@ class AnalyzerApp:
         self.database = StickerDatabase()
         self.history = HistoryManager()
         self.matcher = StickerMatcher(self.database.items)
-        self.trade_detector: TradeDetector | None = None
+        self.trade_window: TradeWindow | None = None
+        self.vision_lock = threading.Lock()
         self.annotation_overlay: ScreenOverlay | None = None
         self.detected_window: Rect | None = None
         self.marks: list | None = None
@@ -912,6 +915,22 @@ class AnalyzerApp:
                 self._scan_worker()
             self.scan_stop.wait(self.settings.scan_interval_seconds)
 
+    def _vision(self) -> tuple[TradeWindow, ScreenDetector]:
+        with self.vision_lock:
+            if self.trade_window is None:
+                self.trade_window = TradeWindow()
+            if self.detector is None or self.detector_source is not self.database.items:
+                self.detector_source = self.database.items
+                self.detector = ScreenDetector(self.detector_source)
+            return self.trade_window, self.detector
+
+    def _grab(self, area: Rect):
+        overlay = self.annotation_overlay
+        if overlay is not None and not overlay.excluded:
+            overlay.hide_for_capture()
+            time.sleep(0.03)
+        return capture(area).convert("RGB")
+
     def _scan_worker(self) -> None:
         try:
             windows = roblox_windows()
@@ -919,27 +938,29 @@ class AnalyzerApp:
                 self.events.put(("trade_missing", "Окно Roblox не найдено."))
                 return
             window = max((rect for _, rect in windows), key=lambda rect: rect.width * rect.height)
-            screen = capture(window)
-            if self.trade_detector is None:
-                self.trade_detector = TradeDetector()
-            regions = self.trade_detector.locate(screen, window)
-            if not regions:
-                self.events.put(("trade_missing", "Окно игры найдено. Ожидаю активный трейд с предложениями."))
+            screen = self._grab(window)
+            frame = np.array(screen)
+            trade_window, detector = self._vision()
+            layout = trade_window.locate(frame)
+            if not layout:
+                self.events.put(("trade_missing", "Окно Trade Offer не подтверждено. Ожидаю трейд."))
                 return
-            region_a, region_b = regions
-            image_a = screen.crop((region_a.x - window.x, region_a.y - window.y,
-                                   region_a.x - window.x + region_a.width,
-                                   region_a.y - window.y + region_a.height))
-            image_b = screen.crop((region_b.x - window.x, region_b.y - window.y,
-                                   region_b.x - window.x + region_b.width,
-                                   region_b.y - window.y + region_b.height))
-            local_a, local_b = Rect(0, 0, image_a.width, image_a.height), Rect(0, 0, image_b.width, image_b.height)
-            rows, cols, threshold = self.settings.grid_rows, self.settings.grid_columns, self.settings.confidence_threshold
-            matcher = self.matcher
-            found_a = matcher.recognize(image_a, local_a, cols, rows, threshold)
-            found_b = matcher.recognize(image_b, local_b, cols, rows, threshold)
-            self.events.put(("scan_result", (image_a, image_b, found_a, found_b,
-                                               matcher.template_count, region_a, region_b)))
+            sides, images, regions = [], [], []
+            for zones in (layout.yours, layout.theirs):
+                rows = []
+                for zone in zones:
+                    part = crop(frame, zone)
+                    found = detector.detect(part, plain=True)
+                    for item in found:
+                        rows.append(Recognition(item.sticker, item.score, len(rows) + 1))
+                    for _ in unknown_items(part, found):
+                        rows.append(Recognition(None, 0.0, len(rows) + 1))
+                main = max(zones, key=lambda z: z.width * z.height)
+                sides.append(rows)
+                images.append(screen.crop((main.x, main.y, main.x + main.width, main.y + main.height)))
+                regions.append(Rect(window.x + main.x, window.y + main.y, main.width, main.height))
+            count = len({item.slug for item in detector.items})
+            self.events.put(("scan_result", (*images, *sides, count, *regions)))
         except Exception as exc:
             log.exception("Screen recognition failed")
             self.events.put(("scan_error", str(exc)))
@@ -1034,32 +1055,49 @@ class AnalyzerApp:
 
     def _highlight_loop(self, once: bool) -> None:
         try:
-            found, last_full = [], 0.0
+            layout, checked = None, 0.0
             while once or (not self.scan_stop.is_set() and self.state in ("Running", "Paused")):
                 if self.state == "Paused" and not once:
                     time.sleep(0.1)
                     continue
-                if self.detector is None or self.detector_source is not self.database.items:
-                    self.detector_source = self.database.items
-                    self.detector = ScreenDetector(self.detector_source)
-                overlay = self.annotation_overlay
-                if overlay is None or not self.settings.show_overlay:
+                if self.annotation_overlay is None or not self.settings.show_overlay:
                     break
+                trade_window, detector = self._vision()
                 desktop = virtual_desktop()
-                frame = np.array(capture(desktop))
-                if once or time.monotonic() - last_full > 0.6:
-                    found, last_full = self.detector.detect(frame), time.monotonic()
-                else:
-                    found = self.detector.track(frame, found)
+                frame = np.array(self._grab(desktop))
+                zones = layout.yours + layout.theirs if layout else []
+                if (time.monotonic() - checked > (3.0 if layout else 0.7)
+                        or any(yellow_share(crop(frame, z)) < 0.3 for z in zones)):
+                    layout, checked = trade_window.locate(frame), time.monotonic()
+                    zones = layout.yours + layout.theirs if layout else []
+                marks, badges, sides, unrecognized = [], [], [], False
+                for side in ((layout.yours, layout.theirs) if layout else ()):
+                    items = []
+                    sides.append(items)
+                    for zone in side:
+                        part = crop(frame, zone)
+                        found = detector.detect(part, plain=True)
+                        unrecognized |= unexplained(zone, unknown_items(part, found), layout.totals)
+                        for d in found:
+                            items.append(d.sticker)
+                            priced = d.sticker and (d.sticker.has_value or d.sticker.value_text)
+                            marks.append((Rect(desktop.x + zone.x + d.rect.x, desktop.y + zone.y + d.rect.y,
+                                               d.rect.width, d.rect.height),
+                                          f"{_price_range(d.sticker)} ★" if priced else "стоимость неизвестна",
+                                          d.sticker.name if d.sticker else "название неизвестно"))
+                letter = judge(*sides, unrecognized) if layout else None
+                if letter:
+                    for side in (layout.yours, layout.theirs):
+                        zone = max(side, key=lambda z: z.y + z.height)
+                        spot = badge_spot(zone, layout.totals, frame.shape[0])
+                        badges.append((Rect(desktop.x + spot.x, desktop.y + spot.y,
+                                            spot.width, spot.height), letter))
                 if not once and self.scan_stop.is_set():
                     break
-                self.marks = [(Rect(d.rect.x + desktop.x, d.rect.y + desktop.y, d.rect.width, d.rect.height),
-                               f"{_price_range(d.sticker)} ★" if d.sticker and (d.sticker.has_value or d.sticker.value_text)
-                               else "стоимость неизвестна",
-                               d.sticker.name if d.sticker else "название неизвестно") for d in found]
+                self.marks = (marks, badges)
                 if once:
                     break
-                time.sleep(0.04)
+                time.sleep(0.05)
         except Exception:
             log.exception("Highlight loop failed")
 
@@ -1068,7 +1106,7 @@ class AnalyzerApp:
         if marks is not None and self.annotation_overlay:
             active = self.settings.show_overlay and self.state != "Stopped"
             once = self.state not in ("Running", "Paused")
-            self.annotation_overlay.render(marks if active or (once and self.settings.show_overlay) else [])
+            self.annotation_overlay.render(*(marks if active or (once and self.settings.show_overlay) else ([],)))
         self.root.after(30, self._draw_marks)
 
     def _display_preview(self, image_a: Image.Image, image_b: Image.Image) -> None:
