@@ -5,12 +5,13 @@ import tkinter as tk
 from tkinter import font as tkfont
 
 from .models import Rect
+from .verdict import COLORS
 
 
 _CLEAR = "#13a7c9"
 
 
-GAP = 5
+GAP = 0
 
 
 class ScreenOverlay:
@@ -33,6 +34,9 @@ class ScreenOverlay:
         if hasattr(ctypes, "windll"):
             self.hwnd = ctypes.windll.user32.GetAncestor(self.hwnd, 2) or self.hwnd
         self._make_click_through()
+        self.excluded = False
+        if hasattr(ctypes, "windll"):
+            self.excluded = bool(ctypes.windll.user32.SetWindowDisplayAffinity(self.hwnd, 0x11))
         self.label_font = tkfont.Font(root=root, family="Segoe UI", size=10, weight="bold")
         self.hide_for_capture()
 
@@ -48,7 +52,7 @@ class ScreenOverlay:
         except (AttributeError, OSError):
             pass
 
-    def render(self, marks: list[tuple[Rect, str, str]]) -> None:
+    def render(self, marks: list[tuple[Rect, str, str]], badges=()) -> None:
         """marks: (screen rect, price shown above, name shown below)."""
         self.canvas.delete("all")
         for rect, price, name in marks:
@@ -63,7 +67,13 @@ class ScreenOverlay:
                 self.canvas.create_rectangle(x, y, x + w, y + h, fill="#15382a", outline="#e1bd68")
                 self.canvas.create_text(x + w // 2, y + h // 2, text=text,
                                         fill="#fff4d7", font=self.label_font)
-        if marks:
+        for rect, letter in badges:
+            left, top = rect.x - self.desktop.x, rect.y - self.desktop.y
+            self.canvas.create_rectangle(left, top, left + rect.width, top + rect.height,
+                                         fill=COLORS[letter], outline="#1b1b1b", width=3)
+            self.canvas.create_text(left + rect.width // 2, top + rect.height // 2, text=letter,
+                                    fill="#111111", font=("Segoe UI", 20, "bold"))
+        if marks or badges:
             self.show_for_capture()
         else:
             self.hide_for_capture()
