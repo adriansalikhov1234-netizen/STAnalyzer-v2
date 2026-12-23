@@ -11,18 +11,70 @@ permissions:
 jobs:
   windows-exe:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -r requirements.txt pyinstaller
-      - run: python build.py
+
+      - name: Find and check project
+        shell: python
+        run: |
+          import os, sys, zipfile
+          from pathlib import Path
+
+          def find():
+              hits = [p.parent for p in Path(".").rglob("ui.py") if p.parent.name == "sticker_trade_analyzer"]
+              return sorted(hits, key=lambda p: (not (p / "detector.py").exists(), len(p.parts), str(p)))
+
+          hits = find()
+          if not hits:
+              for n, z in enumerate(Path(".").rglob("*.zip")):
+                  zipfile.ZipFile(z).extractall(f"_unzipped{n}")
+              hits = find()
+          if not hits:
+              print("Repository contents:", *sorted(str(p) for p in Path(".").rglob("*") if ".git" not in p.parts), sep="\n")
+              sys.exit("ERROR: folder sticker_trade_analyzer with ui.py was not found")
+          package = hits[0]
+          print("Project folder:", package.parent.resolve())
+
+          need = ["__init__.py", "__main__.py", "ui.py", "overlay.py", "detector.py"]
+          missing = [name for name in need if not (package / name).exists()]
+          if missing:
+              sys.exit(f"ERROR: missing in {package}: {', '.join(missing)}")
+          stray = [str(package.parent / n) for n in ("ui.py", "overlay.py", "detector.py") if (package.parent / n).exists()]
+          if stray:
+              sys.exit(f"ERROR: move these files into {package}, replacing the old ones: {', '.join(stray)}")
+          ui = (package / "ui.py").read_text(encoding="utf-8")
+          overlay = (package / "overlay.py").read_text(encoding="utf-8")
+          if "overlay.excluded" in ui and "self.excluded" not in overlay:
+              sys.exit("ERROR: ui.py is old but overlay.py is new: upload the new ui.py")
+
+          (package.parent / "run_app.py").write_text(
+              "from sticker_trade_analyzer.__main__ import main\n\nif __name__ == '__main__':\n    main()\n", encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"PROJECT={package.parent.resolve()}\n")
+
+      - name: Install dependencies
+        run: pip install "Pillow>=10.4,<13" "mss>=9.0,<11" "requests>=2.32,<3" "rapidocr-onnxruntime>=1.2.3,<1.3" "numpy>=1.26" "opencv-python>=4.8" pyinstaller
+
+      - name: Check that the program imports
+        working-directory: ${{ env.PROJECT }}
+        run: python -c "import sticker_trade_analyzer.__main__, sticker_trade_analyzer.ui"
+
+      - name: Build exe
+        working-directory: ${{ env.PROJECT }}
+        run: pyinstaller --clean --noconfirm --onefile --windowed --noupx --name StickerTradeAnalyzer --paths . --collect-data rapidocr_onnxruntime --collect-submodules rapidocr_onnxruntime --hidden-import mss.windows --hidden-import PIL._tkinter_finder run_app.py
+
       - uses: actions/upload-artifact@v4
         with:
           name: StickerTradeAnalyzer
-          path: dist/StickerTradeAnalyzer.exe
+          path: ${{ env.PROJECT }}/dist/StickerTradeAnalyzer.exe
+          if-no-files-found: error
+
       - if: github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/StickerTradeAnalyzer.exe
+          files: ${{ env.PROJECT }}/dist/StickerTradeAnalyzer.exe
