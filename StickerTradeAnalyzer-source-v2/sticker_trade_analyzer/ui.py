@@ -1302,4 +1302,3 @@ def _change(value: float | None) -> str:
 
 def _display_value_text(value: str) -> str:
     return value.replace(">=", "≥").replace("{", "").replace("}", "").replace("+", " + ")
-
