@@ -3,7 +3,7 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 root = Path(SPECPATH)
-datas = [(str(root / "resources"), "resources")]
+datas = []
 datas += collect_data_files("rapidocr_onnxruntime")
 
 a = Analysis(
